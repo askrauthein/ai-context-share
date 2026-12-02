@@ -14,6 +14,10 @@ ALIASES = {
     "antigravity": "antigravity",
     "agy": "antigravity",
     "ag": "antigravity",
+    # Both surfaces use the same on-disk conversation format.  The CLI keeps
+    # the spelling of this alias separately when deciding which app to open.
+    "antigravity-ide": "antigravity",
+    "agy-ide": "antigravity",
 }
 
 

@@ -160,6 +160,7 @@ def _import(ctx: Context, args) -> int:
 def _do_import(ctx: Context, args) -> Optional[dict]:
     """Write ctx into args.to; returns the writer's result (None on error, {} on dry run)."""
     target = resolve(args.to)
+    surface = "antigravity-ide" if args.to.lower() in ("antigravity-ide", "agy-ide") else target
     cwd = _target_cwd(ctx, args.cwd)
     budget = _budget(args)
     if not os.path.isdir(cwd):
@@ -213,7 +214,7 @@ def _do_import(ctx: Context, args) -> Optional[dict]:
         print(f"\nopen the workspace in {TOOL_NAMES[target]} and send:\n  {res['prompt']}")
     if args.copy and follow and _copy(follow):
         print("(copied to clipboard)")
-    res.update(target=target, cwd=cwd, title=ctx.title)
+    res.update(target=target, surface=surface, cwd=cwd, title=ctx.title)
     return res
 
 
@@ -223,11 +224,22 @@ def cmd_import(args) -> int:
 
 
 def cmd_transfer(args) -> int:
-    return _import(_load(args.source, args.session), args)
+    res = _do_import(_load(args.source, args.session), args)
+    if res is None:
+        return 2
+    if not res or res.get("target") != "antigravity":
+        return 0
+    return _launch(
+        "antigravity", None, res["cwd"], res["title"], [], res.get("prompt"),
+        False, res.get("surface"),
+    )
 
 
 def _add_import_opts(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--to", required=True, help="target tool: claude, codex or antigravity")
+    p.add_argument(
+        "--to", required=True,
+        help="target tool: claude, codex, antigravity or antigravity-ide",
+    )
     p.add_argument("--cwd", help="workspace to attach the session to (default: the source session's, else current dir)")
     p.add_argument(
         "--handoff",
@@ -547,23 +559,44 @@ def _open_target(key: str, tool: Optional[str], reg: Registry):
 
 
 def _launch(tool: str, session_id: Optional[str], cwd: Optional[str], title: str,
-            extra: List[str], prompt: Optional[str], dry: bool) -> int:
+            extra: List[str], prompt: Optional[str], dry: bool, surface: Optional[str] = None) -> int:
     if cwd and not os.path.isdir(cwd):
         raise NotFound(f"workspace {cwd} no longer exists")
     if tool == "antigravity":
-        cmd = ["open", "-a", "Antigravity"] + ([cwd] if cwd else [])
-        what = f'paste the prompt (copied to the clipboard):\n  {prompt}' if prompt else f'pick the conversation "{title}"'
+        if not cwd:
+            raise NotFound("Antigravity needs a workspace directory")
+        if surface == "antigravity-ide":
+            cmd = antigravity.ide_command(cwd)
+            what = f'paste the prompt (copied to the clipboard):\n  {prompt}' if prompt else f'pick the conversation "{title}"'
+        else:
+            if dry:
+                print(f"open Antigravity Manager project for {shlex.quote(cwd)}")
+                if prompt:
+                    print("and start a conversation with the handoff prompt")
+                return 0
+            try:
+                cmd, project_id = antigravity.open_manager(cwd, prompt)
+            except RuntimeError as exc:
+                print(f"could not prepare Antigravity Manager: {exc}", file=sys.stderr)
+                return 2
+            what = f"opened visual project {project_id}"
         if dry:
             print(" ".join(shlex.quote(c) for c in cmd))
             print(f"then {what}")
             return 0
-        if prompt:
+        if prompt and surface == "antigravity-ide":
             _copy(prompt)
         code = subprocess.run(cmd, check=False).returncode
         if code != 0:
             print("could not start Antigravity (is it installed?)", file=sys.stderr)
             return code
-        print(f"opened Antigravity on {cwd or 'its last workspace'}; {what}")
+        if prompt and surface != "antigravity-ide" and not antigravity.submit_manager_prompt():
+            print(
+                "Antigravity opened with the handoff ready, but automatic Send failed; press Return to import it.",
+                file=sys.stderr,
+            )
+            return 3
+        print(f"opened {'Antigravity IDE' if surface == 'antigravity-ide' else 'Antigravity Manager'} on {cwd}; {what}")
         return 0
 
     binary = _agent_binary(tool) or AGENT_BINARIES[tool]
@@ -591,6 +624,7 @@ def _launch(tool: str, session_id: Optional[str], cwd: Optional[str], title: str
 
 def cmd_open(args) -> int:
     tool = resolve(args.tool) if args.tool else None
+    surface = "antigravity-ide" if args.tool and args.tool.lower() in ("antigravity-ide", "agy-ide") else tool
     extra = list(getattr(args, "agent_args", []))
     reg = _registry(sync="")
     try:
@@ -600,14 +634,14 @@ def cmd_open(args) -> int:
 
     if target[0] == "session":
         h = target[1]
-        return _launch(h.tool, h.session_id, h.cwd, h.title, extra, None, args.print)
+        return _launch(h.tool, h.session_id, h.cwd, h.title, extra, None, args.print, surface)
 
     if target[0] == "pending":
         p = target[1]
         rel = os.path.relpath(p.handoff, p.cwd)
         prompt = (f"Read {rel} in full. It is the transcript of a previous session in another AI tool. "
                   "Summarize the goal, what was done and what is still open, then wait for my next instruction.")
-        return _launch(p.tool, None, p.cwd, "", extra, prompt, args.print)
+        return _launch(p.tool, None, p.cwd, "", extra, prompt, args.print, surface)
 
     _, src, name = target
     if args.print:
@@ -627,7 +661,7 @@ def cmd_open(args) -> int:
     print()
     if res.get("native"):
         return _launch(tool, res["id"], res["cwd"], res["title"], extra, None, False)
-    return _launch(tool, None, res["cwd"], res["title"], extra, res.get("prompt"), False)
+    return _launch(tool, None, res["cwd"], res["title"], extra, res.get("prompt"), False, res.get("surface"))
 
 
 def cmd_resume(args) -> int:

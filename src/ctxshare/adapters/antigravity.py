@@ -16,9 +16,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import time
+import uuid
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
-from urllib.parse import unquote, urlparse
+from urllib.error import URLError
+from urllib.parse import unquote, urlencode, urlparse
+from urllib.request import Request, urlopen
 
 from ..model import Artifact, Context, Session
 from ..render import Budget, to_markdown
@@ -26,6 +31,8 @@ from .base import pick, ts_to_iso
 
 NAME = "antigravity"
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+MANAGER_APP = "Antigravity"
+IDE_CLI = Path("/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide")
 
 
 def root() -> Path:
@@ -233,3 +240,124 @@ def write_handoff(ctx: Context, cwd: str, budget: Budget, target: str) -> Dict[s
         "Summarize the goal, what was done and what is still open, then wait for my next instruction."
     )
     return {"id": path.stem, "path": str(path), "prompt": prompt}
+
+
+# --- launching the two Antigravity surfaces --------------------------------
+
+
+def _daemon_file() -> Optional[Path]:
+    daemon = root() / "daemon"
+    files = sorted(daemon.glob("hub_*.json"), key=lambda p: p.stat().st_mtime, reverse=True) if daemon.is_dir() else []
+    for path in files:
+        try:
+            data = json.loads(path.read_text())
+            os.kill(int(data["pid"]), 0)
+            if data.get("httpPort") and data.get("csrfToken"):
+                return path
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
+def _manager_connection(start: bool = True, timeout: float = 12.0) -> dict:
+    """Return the running Manager's loopback endpoint, starting it on macOS."""
+    path = _daemon_file()
+    if path is None and start:
+        subprocess.run(["open", "-a", MANAGER_APP], check=False)
+        deadline = time.monotonic() + timeout
+        while path is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+            path = _daemon_file()
+    if path is None:
+        raise RuntimeError("Antigravity Manager is not running (or its local API was not found)")
+    return json.loads(path.read_text())
+
+
+def _rpc(method: str, body: dict, connection: Optional[dict] = None) -> dict:
+    connection = connection or _manager_connection()
+    url = (
+        f"http://127.0.0.1:{int(connection['httpPort'])}/"
+        f"exa.language_server_pb.LanguageServerService/{method}"
+    )
+    req = Request(
+        url,
+        data=json.dumps(body).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "x-codeium-csrf-token": connection["csrfToken"],
+        },
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=10) as response:
+            raw = response.read()
+    except (OSError, URLError) as exc:
+        raise RuntimeError(f"Antigravity Manager API failed: {exc}") from exc
+    return json.loads(raw or b"{}")
+
+
+def _resource_uri(project: dict) -> Optional[str]:
+    for resource in project.get("projectResources", {}).get("resources", []):
+        uri = resource.get("folderUri")
+        if uri:
+            return uri
+        git = resource.get("gitFolder")
+        if isinstance(git, dict) and git.get("folderUri"):
+            return git["folderUri"]
+    return None
+
+
+def ensure_manager_project(cwd: str) -> str:
+    """Return the Manager project for cwd, creating the visual container."""
+    connection = _manager_connection()
+    wanted = Path(cwd).resolve().as_uri()
+    ids = _rpc("ListProjects", {}, connection).get("projectIds", [])
+    ids = [project_id for project_id in ids if project_id != "outside-of-project"]
+    if ids:
+        projects = _rpc("ReadProjects", {"ids": ids}, connection).get("projects", [])
+        for project in projects:
+            uri = _resource_uri(project)
+            if uri and Path(unquote(urlparse(uri).path)).resolve() == Path(cwd).resolve():
+                return project["id"]
+
+    project_id = str(uuid.uuid4())
+    project = {
+        "id": project_id,
+        "name": Path(cwd).resolve().name or "workspace",
+        "projectResources": {"resources": [{"folderUri": wanted}]},
+        "settings": {},
+    }
+    _rpc("CreateProject", {"project": project}, connection)
+    return project_id
+
+
+def manager_deep_link(project_id: str, prompt: Optional[str] = None) -> str:
+    query = {"project": project_id}
+    if prompt:
+        query["prompt"] = prompt
+    return "antigravity://open?" + urlencode(query)
+
+
+def open_manager(cwd: str, prompt: Optional[str] = None) -> Tuple[List[str], str]:
+    project_id = ensure_manager_project(cwd)
+    link = manager_deep_link(project_id, prompt)
+    return ["open", link], project_id
+
+
+def submit_manager_prompt(delay: float = 0.8) -> bool:
+    """Submit the prompt populated by the deep link in the Manager window."""
+    script = (
+        f"delay {delay}\n"
+        'tell application "Antigravity" to activate\n'
+        'tell application "System Events"\n'
+        '  tell process "Antigravity" to key code 36\n'
+        "end tell\n"
+    )
+    return subprocess.run(
+        ["osascript", "-e", script], check=False, capture_output=True,
+    ).returncode == 0
+
+
+def ide_command(cwd: str) -> List[str]:
+    binary = str(IDE_CLI) if IDE_CLI.exists() else "antigravity-ide"
+    return [binary, "--new-window", cwd]

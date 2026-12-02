@@ -40,7 +40,8 @@ Without installing: `PYTHONPATH=src python3 -m ctxshare ...`
 | `ctxshare find KEY [--deep] [-t TOOL] [--json]` | Find contexts by any key: an id from any tool, a name, a title or a path |
 | `ctxshare open KEY [TOOL] [--print] [-- AGENT_ARGS]` | Start the agent on the matching session, importing it first if that tool has none |
 
-`TOOL` is `claude` (`cc`), `codex` or `antigravity` (`agy`). `SESSION` is `latest`
+`TOOL` is `claude` (`cc`), `codex`, `antigravity` (`agy`, the Manager UI) or
+`antigravity-ide` (`agy-ide`). `SESSION` is `latest`
 (the newest session in the current directory, else the newest overall), an id,
 an id prefix, or a transcript path.
 
@@ -138,8 +139,12 @@ $ ctxshare open my-project agy --print            # show what would happen, star
 - Claude Code and Codex are started with `claude --resume <id>` / `codex resume <id>` in the
   session's directory, replacing the ctxshare process. They are interactive: without a
   terminal, `open` only prints the command (exit code 3).
-- Antigravity has no command line for conversations: `open` runs `open -a Antigravity
-  <workspace>` (macOS) and, for a pending handoff, copies the prompt to the clipboard.
+- For Antigravity, `open` uses the Manager's local API to find or create the visual project
+  for the workspace, opens an `antigravity://open` deep link with the handoff prompt, and
+  submits it to create the conversation.
+  `antigravity-ide` instead opens the folder in a new IDE window and copies the prompt.
+- `transfer ... --to antigravity` performs those same steps immediately: it writes the
+  handoff, creates or reuses the visual project, and starts its new conversation.
 - A key that matches more than one context is refused with the list of candidates.
 
 Commands: `name add|link|unlink|list|show|sync|rename|rm`, `resume NAME [TOOL] [--exec]`.

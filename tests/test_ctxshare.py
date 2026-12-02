@@ -477,10 +477,19 @@ class OpenTests(Base):
         self.assertEqual(self.execs, [])
 
     def test_antigravity_pending_opens_app_with_prompt(self):
-        run_cli("transfer", "codex", self.tid, "--to", "agy", "--name", "p2")
-        code, out = self.tty("open", "p2", "agy")
-        self.assertEqual(self.runs, [["open", "-a", "Antigravity", str(self.ws)]])
+        with mock.patch("ctxshare.cli.antigravity.open_manager", return_value=(["open", "antigravity://open?project=p"], "p")), \
+             mock.patch("ctxshare.cli.antigravity.submit_manager_prompt", return_value=True):
+            code, out = run_cli("transfer", "codex", self.tid, "--to", "agy", "--name", "p2")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.runs, [["open", "antigravity://open?project=p"]])
         self.assertIn("Read .ctxshare/codex-", out)
+
+    def test_antigravity_ide_opens_workspace_and_copies_prompt(self):
+        with mock.patch("ctxshare.cli.antigravity.ide_command", return_value=["antigravity-ide", "--new-window", str(self.ws)]):
+            code, out = run_cli("transfer", "codex", self.tid, "--to", "agy-ide", "--name", "p2")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.runs, [["antigravity-ide", "--new-window", str(self.ws)]])
+        self.assertIn("Antigravity IDE", out)
 
     def test_ambiguous_key_is_refused(self):
         codex_fixture(self.codex_root, "/other")  # same id twice would be odd; use titles instead
