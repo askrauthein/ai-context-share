@@ -404,6 +404,42 @@ class AntigravityChatTests(Base):
         self.assertEqual(len(claude.list_sessions()), 2)
         self.assertIsNone(claude_desktop.sessions_dir())
 
+    def test_project_to_codex(self):
+        code, out = run_cli("transfer", "agy", "--project", "my project", "--to", "codex")
+        self.assertEqual(code, 0, out)
+        self.assertIn("2 imported", out)
+        self.assertEqual(len(codex.list_sessions()), 2)
+        code, out = run_cli("transfer", "agy", "--project", "my project", "--to", "codex")
+        self.assertIn("0 imported, 2 already there", out)
+
+    def test_deep_find_searches_antigravity_chat(self):
+        code, out = run_cli("find", "paginação", "--deep")
+        self.assertEqual(code, 0, out)
+        self.assertIn("c1111111", out)
+        self.assertIn("[content]", out)
+
+    def test_pending_handoff_matched_by_prompt(self):
+        from ctxshare import sync
+        reg = Registry()
+        try:
+            reg.add_pending("p9", "antigravity", str(self.ws), str(self.ws / ".ctxshare" / "codex-019a0000.md"),
+                            sync.known_ids("antigravity"))
+            con = sqlite3.connect(self.agy_root / "conversation_summaries.db")
+            uri = json.dumps([self.ws.as_uri()])
+            for cid, prompt in (("d1111111-0000-0000-0000-000000000001", "something else"),
+                                ("d2222222-0000-0000-0000-000000000002", "Read .ctxshare/codex-019a0000.md in full.")):
+                con.execute("INSERT INTO conversation_summaries VALUES (?, 't', '2026-05-01 00:00:00+00:00', ?, '', '')",
+                            (cid, uri))
+                con.execute("INSERT INTO conversations_fts_content (c0, c1, c8, c9, c13, c14) VALUES (?, 0, ?, '[]', ?, '')",
+                            (cid, json.dumps([[0, 0]]), prompt + "\n"))
+            con.commit()
+            con.close()
+            [outcome] = sync.sync(reg, "p9")
+            self.assertEqual(outcome.status, "linked")
+            self.assertEqual(reg.resolve("p9", "antigravity").session_id, "d2222222-0000-0000-0000-000000000002")
+        finally:
+            reg.close()
+
     def test_projects_command(self):
         with mock.patch("ctxshare.adapters.antigravity._manager_connection", side_effect=RuntimeError("down")):
             code, out = run_cli("projects")

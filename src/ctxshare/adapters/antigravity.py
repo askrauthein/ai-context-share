@@ -147,11 +147,14 @@ def _db() -> Optional[sqlite3.Connection]:
     path = root() / "conversation_summaries.db"
     if not path.is_file():
         return None
+    con = None
     try:
         con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
         con.execute("SELECT 1 FROM conversation_summaries LIMIT 1")
         return con
     except sqlite3.Error:
+        if con is not None:
+            con.close()
         return None
 
 
@@ -221,8 +224,8 @@ def _index() -> Dict[str, dict]:
 def _segments(body: str, offsets) -> List[Tuple[int, str]]:
     """Split one indexed body into (step, text) using its [[step, byte offset], ...] list."""
     try:
-        marks = json.loads(_text(offsets) or "[]")
-    except ValueError:
+        marks = [(int(step), int(start)) for step, start in json.loads(_text(offsets) or "[]")]
+    except (ValueError, TypeError):
         return []
     raw = _text(body).encode("utf-8")
     out = []
@@ -230,7 +233,7 @@ def _segments(body: str, offsets) -> List[Tuple[int, str]]:
         end = marks[i + 1][1] if i + 1 < len(marks) else len(raw)
         text = raw[start:end].decode("utf-8", errors="replace").strip()
         if text:
-            out.append((int(step), text))
+            out.append((step, text))
     return out
 
 
@@ -417,6 +420,8 @@ def find_project(selector: str, api: bool = True) -> dict:
     """A visual project by id, id prefix, name or folder path."""
     from .base import NotFound
 
+    if not selector:
+        raise NotFound("give a project name, id or folder (see: ctxshare projects)")
     projects = list_projects(api)
     real = os.path.realpath(selector) if os.path.exists(selector) else None
     for test in (

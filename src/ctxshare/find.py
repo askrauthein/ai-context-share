@@ -20,7 +20,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from .adapters import ADAPTERS
+from .adapters import ADAPTERS, antigravity
 from .adapters.base import open_text
 from .model import Session
 from .registry import Link, Pending, Registry
@@ -109,7 +109,10 @@ def find(key: str, reg: Registry, tools: Optional[List[str]] = None, deep: bool 
             h.matched.append("title")
         if _contains(h.cwd, key):
             h.matched.append("cwd")
-        if deep and "id" not in h.matched and k in sessions and _file_contains(sessions[k].path, key):
+        if deep and "id" not in h.matched and k in sessions and (
+            _file_contains(sessions[k].path, key)
+            or (h.tool == "antigravity" and any(key in m.text.lower() for m in antigravity.chat_messages(h.session_id)))
+        ):
             h.matched.append("content")
 
     names = {r["name"]: r["description"] for r in reg.names()}

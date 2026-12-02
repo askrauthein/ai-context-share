@@ -234,12 +234,18 @@ def _project_name(name: str) -> Optional[str]:
     return slug if slug and NAME_RE.match(slug) else None
 
 
-def _already_imported(reg: Registry, target: str, source_id: str) -> Optional[Link]:
-    for l in reg.links(tool=target):
-        if l.source_tool == "antigravity" and l.source_id == source_id and l.origin == "import":
-            if target != "claude" or any(s.id == l.session_id for s in ADAPTERS["claude"].list_sessions()):
-                return l
-    return None
+def _imported_from_antigravity(target: str) -> dict:
+    """Antigravity conversation id -> the link of its import into ``target`` that still exists on disk."""
+    on_disk = {s.id for s in ADAPTERS[target].list_sessions()}
+    reg = _registry()
+    try:
+        links = reg.links(tool=target)
+    finally:
+        reg.close()
+    return {
+        l.source_id: l for l in links
+        if l.origin == "import" and l.source_tool == "antigravity" and l.session_id in on_disk
+    }
 
 
 def cmd_transfer_project(args) -> int:
@@ -264,12 +270,9 @@ def cmd_transfer_project(args) -> int:
     print(f"Antigravity project {project['name']} ({project['id']}): {len(sessions)} conversations -> "
           f"{TOOL_NAMES[target]} in {cwd}\n")
     imported = skipped = 0
+    previous = {} if args.dry_run else _imported_from_antigravity(target)
     for s in reversed(sessions):  # oldest first, so the newest ends up on top of the sidebar
-        reg = _registry()
-        try:
-            done = None if args.dry_run else _already_imported(reg, target, s.id)
-        finally:
-            reg.close()
+        done = previous.get(s.id)
         if done:
             print(f"skip {s.id[:8]}  {s.title}: already imported as {target} {done.session_id}")
             if target == "claude" and not args.no_desktop and not args.dry_run:

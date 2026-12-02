@@ -53,11 +53,16 @@ def candidates(p: Pending) -> List[Session]:
     if p.tool == "antigravity":
         known = set(json.loads(p.known_ids))
         here = os.path.realpath(p.cwd)
-        return [
+        new = [
             s
             for s in antigravity.list_sessions()
             if s.id not in known and (not s.cwd or os.path.realpath(s.cwd) == here)
         ]
+        # The search index holds the prompts: the conversation that was asked to read
+        # the handoff is the exact match. Fall back to "new in this workspace" when the
+        # index has not caught up yet.
+        exact = [s for s in new if any(marker in m.text for m in antigravity.chat_messages(s.id))]
+        return exact or new
     return []
 
 

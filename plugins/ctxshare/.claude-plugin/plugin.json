@@ -1,0 +1,11 @@
+{
+  "name": "ctxshare",
+  "version": "0.2.0",
+  "description": "Ask in plain words to list, find, move, open or name sessions across Claude Code, Codex and Antigravity, including whole Antigravity visual projects into Claude.",
+  "author": {
+    "name": "Adriano Krauthein"
+  },
+  "homepage": "https://github.com/askrauthein/ai-context-share",
+  "repository": "https://github.com/askrauthein/ai-context-share",
+  "keywords": ["claude-code", "codex", "antigravity", "sessions", "context", "handoff"]
+}
