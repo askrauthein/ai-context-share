@@ -119,6 +119,8 @@ def preamble(ctx: Context, target: str) -> str:
         lines.append(f"- Title: {ctx.title}")
     if ctx.cwd:
         lines.append(f"- Working directory: {ctx.cwd}")
+    if ctx.project:
+        lines.append(f"- Project: {ctx.project}")
     if ctx.updated_at:
         lines.append(f"- Last activity: {ctx.updated_at}")
     lines.append(

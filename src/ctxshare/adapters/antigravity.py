@@ -5,10 +5,17 @@
                             walkthrough.md, ...) with <name>.metadata.json beside them.
 * agyhub_summaries_proto.pb - plain protobuf with each conversation's title and
                             workspace URI.
+* conversation_summaries.db - SQLite kept by the Manager: one row per
+                            conversation with its visual project (project_id),
+                            and a full-text index (conversations_fts) whose
+                            user_body/agent_body columns hold the plain text of
+                            every prompt and reply, with per-step byte offsets.
 
-Export therefore carries titles, workspace and artifacts, not the chat turns.
-Import cannot write an encrypted conversation, so it writes a handoff file into
-the workspace and prints the prompt that makes the agent read it.
+Export carries the title, workspace, visual project, the text of the chat
+(prompts and replies, read from the search index; tool calls are not indexed)
+and the artifacts.  Import cannot write an encrypted conversation, so it writes
+a handoff file into the workspace and prints the prompt that makes the agent
+read it.
 """
 
 from __future__ import annotations
@@ -16,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import time
 import uuid
@@ -25,13 +33,14 @@ from urllib.error import URLError
 from urllib.parse import unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
-from ..model import Artifact, Context, Session
+from ..model import Artifact, Context, Message, Session
 from ..render import Budget, to_markdown
 from .base import pick, ts_to_iso
 
 NAME = "antigravity"
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 MANAGER_APP = "Antigravity"
+NO_PROJECT = "outside-of-project"
 IDE_CLI = Path("/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide")
 
 
@@ -131,6 +140,129 @@ def _summaries() -> Dict[str, Tuple[str, Optional[str]]]:
     return out
 
 
+# --- conversation_summaries.db (Manager's index) -----------------------------
+
+
+def _db() -> Optional[sqlite3.Connection]:
+    path = root() / "conversation_summaries.db"
+    if not path.is_file():
+        return None
+    try:
+        con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+        con.execute("SELECT 1 FROM conversation_summaries LIMIT 1")
+        return con
+    except sqlite3.Error:
+        return None
+
+
+def _text(value) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value or ""
+
+
+def _workspace(uris: str) -> Optional[str]:
+    try:
+        items = json.loads(uris or "[]")
+    except ValueError:
+        return None
+    for uri in items:
+        if isinstance(uri, str) and uri.startswith("file://"):
+            return unquote(urlparse(uri).path)
+    return None
+
+
+def _db_time(value: str) -> Optional[str]:
+    """'2026-12-02 22:39:40.560308+00:00' -> '2026-12-02T22:39:40Z'."""
+    value = _text(value)
+    if len(value) < 19:
+        return None
+    return value[:10] + "T" + value[11:19] + "Z"
+
+
+def _index() -> Dict[str, dict]:
+    """conversation id -> title, workspace, project id/name, updated_at, parent."""
+    con = _db()
+    if con is None:
+        return {}
+    out: Dict[str, dict] = {}
+    try:
+        for cid, title, uris, mtime, project_id, parent in con.execute(
+            "SELECT conversation_id, title, workspace_uris, last_modified_time, project_id, "
+            "parent_conversation_id FROM conversation_summaries"
+        ):
+            out[cid] = {
+                "title": _text(title),
+                "cwd": _workspace(_text(uris)),
+                "updated_at": _db_time(mtime),
+                "project_id": _text(project_id) or None,
+                "project": None,
+                "parent": _text(parent) or None,
+            }
+        try:
+            rows = con.execute(
+                "SELECT c0, c10, c11, c12 FROM conversations_fts_content WHERE c1 = -1"
+            ).fetchall()
+        except sqlite3.Error:
+            rows = []
+        for cid, title, _workspace_name, project in rows:
+            row = out.get(cid)
+            if row is None:
+                continue
+            row["title"] = row["title"] or _text(title)
+            row["project"] = _text(project) or None
+    except sqlite3.Error:
+        return out
+    finally:
+        con.close()
+    return out
+
+
+def _segments(body: str, offsets) -> List[Tuple[int, str]]:
+    """Split one indexed body into (step, text) using its [[step, byte offset], ...] list."""
+    try:
+        marks = json.loads(_text(offsets) or "[]")
+    except ValueError:
+        return []
+    raw = _text(body).encode("utf-8")
+    out = []
+    for i, (step, start) in enumerate(marks):
+        end = marks[i + 1][1] if i + 1 < len(marks) else len(raw)
+        text = raw[start:end].decode("utf-8", errors="replace").strip()
+        if text:
+            out.append((int(step), text))
+    return out
+
+
+def chat_messages(cid: str) -> List[Message]:
+    """The prompts and replies of a conversation, in step order, from the search index."""
+    con = _db()
+    if con is None:
+        return []
+    try:
+        rows = con.execute(
+            "SELECT c13, c14, c8, c9 FROM conversations_fts_content "
+            "WHERE c0 = ? AND c1 >= 0 ORDER BY c1",
+            (cid,),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+    steps: List[Tuple[int, int, str, str]] = []
+    for user_body, agent_body, user_offsets, agent_offsets in rows:
+        steps += [(step, 0, "user", text) for step, text in _segments(user_body, user_offsets)]
+        steps += [(step, 1, "assistant", text) for step, text in _segments(agent_body, agent_offsets)]
+    steps.sort()
+    messages: List[Message] = []
+    for _step, _order, role, text in steps:
+        if messages and messages[-1].role == role:
+            messages[-1].text += "\n\n" + text
+        else:
+            messages.append(Message(role, text))
+    return messages
+
+
 # --- listing and export ------------------------------------------------------
 
 
@@ -140,9 +272,10 @@ def _artifact_files(conv_dir: Path) -> Iterator[Path]:
             yield p
 
 
-def list_sessions() -> List[Session]:
+def list_sessions(include_subagents: bool = False) -> List[Session]:
     summaries = _summaries()
-    ids = set(summaries)
+    index = _index()
+    ids = set(summaries) | set(index)
     for sub in ("conversations", "brain"):
         d = root() / sub
         if d.is_dir():
@@ -150,6 +283,11 @@ def list_sessions() -> List[Session]:
     out = []
     for cid in ids:
         title, workspace = summaries.get(cid, ("", None))
+        row = index.get(cid, {})
+        if row.get("parent") and not include_subagents:
+            continue
+        title = title or row.get("title") or ""
+        workspace = workspace or row.get("cwd")
         brain = root() / "brain" / cid
         # Directory mtimes get reset by Antigravity's migrations; artifact metadata is reliable.
         stamps = []
@@ -168,6 +306,9 @@ def list_sessions() -> List[Session]:
                 if first:
                     title = first[0].lstrip("# ").strip()
                     break
+        if row.get("updated_at"):
+            stamps.append(row["updated_at"])
+        project_id = row.get("project_id")
         out.append(
             Session(
                 NAME,
@@ -176,6 +317,8 @@ def list_sessions() -> List[Session]:
                 workspace,
                 max(stamps) if stamps else (ts_to_iso(max(mtimes)) if mtimes else None),
                 str(brain) if brain.is_dir() else None,
+                project_id=project_id if project_id != NO_PROJECT else None,
+                project=row.get("project") if project_id != NO_PROJECT else None,
             )
         )
     return out
@@ -189,7 +332,9 @@ def load(selector: str, cwd: Optional[str] = None) -> Context:
         title=session.title,
         cwd=session.cwd,
         updated_at=session.updated_at,
+        project=session.project,
     )
+    ctx.messages = chat_messages(session.id)
     brain = root() / "brain" / session.id
     if brain.is_dir():
         for f in _artifact_files(brain):
@@ -209,13 +354,84 @@ def load(selector: str, cwd: Optional[str] = None) -> Context:
                     updated_at=meta.get("updatedAt"),
                 )
             )
-    ctx.notes.append(
-        "Antigravity stores the chat itself encrypted; this export holds the conversation's "
-        "title, workspace and the agent's artifacts (task list, plan, walkthrough), not the chat turns."
-    )
-    if not ctx.artifacts:
+    if ctx.messages:
+        ctx.notes.append(
+            "Antigravity stores the conversation encrypted; the prompts and replies here come from its "
+            "search index, which keeps their text but not the agent's tool calls or their output."
+        )
+    else:
+        ctx.notes.append(
+            "Antigravity stores the chat itself encrypted; this export holds the conversation's "
+            "title, workspace and the agent's artifacts (task list, plan, walkthrough), not the chat turns."
+        )
+    if not ctx.artifacts and not ctx.messages:
         ctx.notes.append("This conversation has no artifacts on disk, so only its title and workspace were exported.")
     return ctx
+
+
+# --- visual projects (Manager) ----------------------------------------------
+
+
+def _uri_path(uri: Optional[str]) -> Optional[str]:
+    return unquote(urlparse(uri).path) if uri and uri.startswith("file://") else None
+
+
+def list_projects(api: bool = True) -> List[dict]:
+    """Visual projects: id, name, folder and their (top-level) conversations, newest first.
+
+    Names and folders come from the running Manager's API when it is up; otherwise
+    from the index, which records each conversation's project id, project name and
+    workspace.
+    """
+    sessions = [s for s in list_sessions() if s.project_id]
+    projects: Dict[str, dict] = {}
+    if api:
+        try:
+            connection = _manager_connection(start=False)
+            ids = [i for i in _rpc("ListProjects", {}, connection).get("projectIds", []) if i != NO_PROJECT]
+            if ids:
+                for project in _rpc("ReadProjects", {"ids": ids}, connection).get("projects", []):
+                    projects[project["id"]] = {
+                        "id": project["id"],
+                        "name": project.get("name") or "",
+                        "folder": _uri_path(_resource_uri(project)),
+                        "sessions": [],
+                    }
+        except (RuntimeError, ValueError, KeyError, OSError):
+            pass
+    for s in sorted(sessions, key=lambda s: s.updated_at or "", reverse=True):
+        project = projects.setdefault(
+            s.project_id, {"id": s.project_id, "name": s.project or "", "folder": None, "sessions": []}
+        )
+        project["name"] = project["name"] or s.project or ""
+        project["folder"] = project["folder"] or s.cwd
+        project["sessions"].append(s)
+    return sorted(
+        projects.values(),
+        key=lambda p: (p["sessions"][0].updated_at or "") if p["sessions"] else "",
+        reverse=True,
+    )
+
+
+def find_project(selector: str, api: bool = True) -> dict:
+    """A visual project by id, id prefix, name or folder path."""
+    from .base import NotFound
+
+    projects = list_projects(api)
+    real = os.path.realpath(selector) if os.path.exists(selector) else None
+    for test in (
+        lambda p: p["id"] == selector,
+        lambda p: p["name"] == selector,
+        lambda p: real is not None and p["folder"] and os.path.realpath(p["folder"]) == real,
+        lambda p: p["name"].lower() == selector.lower(),
+        lambda p: p["id"].startswith(selector),
+    ):
+        hits = [p for p in projects if test(p)]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            raise NotFound(f"project {selector!r} is ambiguous: " + ", ".join(f"{p['name']} ({p['id'][:8]})" for p in hits))
+    raise NotFound(f"Antigravity project {selector!r} not found (see: ctxshare projects)")
 
 
 # --- import ------------------------------------------------------------------

@@ -45,6 +45,8 @@ class Session:
     cwd: Optional[str]
     updated_at: Optional[str]
     path: Optional[str] = None
+    project_id: Optional[str] = None  # Antigravity visual project
+    project: Optional[str] = None  # its name
 
 
 @dataclass
@@ -60,6 +62,7 @@ class Context:
     artifacts: List[Artifact] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
     name: Optional[str] = None  # shared name from the ctxshare registry, if any
+    project: Optional[str] = None  # visual project in the source tool (Antigravity), if any
     schema: str = SCHEMA
 
     def to_json(self) -> str:

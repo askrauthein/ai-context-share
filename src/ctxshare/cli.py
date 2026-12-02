@@ -14,10 +14,10 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import __version__
-from .adapters import ADAPTERS, antigravity, resolve
+from .adapters import ADAPTERS, antigravity, claude_desktop, resolve
 from .adapters.base import NotFound, pick
 from .model import Context, Session
-from .registry import Link, Registry
+from .registry import NAME_RE, Link, Registry
 from .find import find as find_contexts
 from .sync import known_ids, sync as sync_pending
 from .render import Budget, TOOL_NAMES, to_markdown
@@ -182,6 +182,11 @@ def _do_import(ctx: Context, args) -> Optional[dict]:
     print(f"  written:   {res['path']}")
     if res.get("index"):
         print(f"  index:     {res['index']}")
+    if target == "claude" and res.get("native") and not getattr(args, "no_desktop", False):
+        desk = claude_desktop.register(res["id"], cwd, f"[{ctx.source_tool}] {ctx.title or ctx.source_id}"[:120])
+        if desk:
+            res["desktop"] = desk["id"]
+            print(f"  desktop:   listed in the Claude app (Code) under {cwd}")
 
     name = args.name or ctx.name
     if name:
@@ -223,7 +228,90 @@ def cmd_import(args) -> int:
     return _import(Context.from_json(text), args)
 
 
+def _project_name(name: str) -> Optional[str]:
+    """A shared name made from a project name ('swarm/board' -> 'swarm-board'), or None."""
+    slug = "".join(c if c.isalnum() or c in "._-" else "-" for c in name).strip("-._")[:64]
+    return slug if slug and NAME_RE.match(slug) else None
+
+
+def _already_imported(reg: Registry, target: str, source_id: str) -> Optional[Link]:
+    for l in reg.links(tool=target):
+        if l.source_tool == "antigravity" and l.source_id == source_id and l.origin == "import":
+            if target != "claude" or any(s.id == l.session_id for s in ADAPTERS["claude"].list_sessions()):
+                return l
+    return None
+
+
+def cmd_transfer_project(args) -> int:
+    """Import every conversation of an Antigravity visual project."""
+    if resolve(args.source) != "antigravity":
+        raise ValueError("--project works with Antigravity visual projects: ctxshare transfer agy --project NAME --to TOOL")
+    target = resolve(args.to)
+    if target == "antigravity":
+        raise ValueError("--project imports into claude or codex")
+    project = antigravity.find_project(args.project)
+    sessions = project["sessions"]
+    cwd = os.path.realpath(args.cwd) if args.cwd else project["folder"]
+    if not cwd or not os.path.isdir(cwd):
+        raise NotFound(
+            f"project {project['name']} has no folder on this machine ({cwd or 'none'}); pass --cwd DIR"
+        )
+    if not sessions:
+        raise NotFound(f"project {project['name']} has no conversations")
+    if not args.name:
+        args.name = _project_name(project["name"])
+    args.cwd = cwd
+    print(f"Antigravity project {project['name']} ({project['id']}): {len(sessions)} conversations -> "
+          f"{TOOL_NAMES[target]} in {cwd}\n")
+    imported = skipped = 0
+    for s in reversed(sessions):  # oldest first, so the newest ends up on top of the sidebar
+        reg = _registry()
+        try:
+            done = None if args.dry_run else _already_imported(reg, target, s.id)
+        finally:
+            reg.close()
+        if done:
+            print(f"skip {s.id[:8]}  {s.title}: already imported as {target} {done.session_id}")
+            if target == "claude" and not args.no_desktop and not args.dry_run:
+                desk = claude_desktop.register(done.session_id, done.cwd or cwd, f"[antigravity] {s.title}"[:120])
+                if desk:
+                    print(f"     desktop: listed in the Claude app (Code)")
+            skipped += 1
+            continue
+        ctx = _load("antigravity", s.id)
+        if _do_import(ctx, args) is None:
+            return 2
+        imported += 1
+        print()
+    print(f"{imported} imported, {skipped} already there")
+    if args.name and not args.dry_run:
+        print(f"see them all with: ctxshare name show {args.name}")
+    return 0
+
+
+def cmd_projects(args) -> int:
+    projects = antigravity.list_projects()
+    if args.json:
+        print(json.dumps(
+            [{**p, "sessions": [asdict(s) for s in p["sessions"]]} for p in projects],
+            ensure_ascii=False, indent=2,
+        ))
+        return 0
+    if not projects:
+        print("no Antigravity visual projects found", file=sys.stderr)
+        return 1
+    home = os.path.expanduser("~")
+    for p in projects:
+        folder = (p["folder"] or "-").replace(home, "~", 1)
+        print(f"{p['id'][:8]}  {p['name']:<24}  {len(p['sessions']):>3} conversations  {folder}")
+        for s in p["sessions"][: args.limit or None]:
+            print(f"    {s.id[:8]}  {(s.updated_at or '')[:16]:<16}  {s.title}")
+    return 0
+
+
 def cmd_transfer(args) -> int:
+    if args.project:
+        return cmd_transfer_project(args)
     res = _do_import(_load(args.source, args.session), args)
     if res is None:
         return 2
@@ -249,6 +337,10 @@ def _add_import_opts(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-index", action="store_true", help="codex: do not register the thread in Codex's index")
     p.add_argument("--copy", action="store_true", help="copy the resume command or prompt to the clipboard")
     p.add_argument("--dry-run", action="store_true", help="print what would be imported and write nothing")
+    p.add_argument(
+        "--no-desktop", action="store_true",
+        help="claude: write only the Claude Code transcript, do not list it in the Claude app's Code sidebar",
+    )
     p.add_argument(
         "--name",
         help="link source and imported session under this shared name (default: the source's name, if any)",
@@ -735,8 +827,17 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("transfer", help="export from one tool and import into another in one step")
     s.add_argument("source", help="source tool")
     s.add_argument("session", nargs="?", default="latest")
+    s.add_argument(
+        "--project",
+        help="antigravity: import every conversation of this visual project (name, id or folder)",
+    )
     _add_import_opts(s)
     s.set_defaults(func=cmd_transfer)
+
+    s = sub.add_parser("projects", help="list Antigravity visual projects and their conversations")
+    s.add_argument("-n", "--limit", type=int, default=5, help="conversations to show per project (0 = all)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_projects)
 
     s = sub.add_parser("name", help="shared names: one name for the matching session in each tool")
     nsub = s.add_subparsers(dest="name_cmd", required=True)

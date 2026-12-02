@@ -9,7 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from ctxshare import cli
-from ctxshare.adapters import antigravity, claude, codex
+from ctxshare.adapters import antigravity, claude, claude_desktop, codex
 from ctxshare.adapters.base import NotFound
 from ctxshare.model import Context, Message
 from ctxshare.registry import Registry
@@ -99,9 +99,11 @@ class Base(unittest.TestCase):
         self.claude_root, self.codex_root, self.agy_root = t / "claude", t / "codex", t / "agy"
         self.ws = t / "ws"
         self.home = t / "home"
-        for d in (self.claude_root, self.codex_root, self.agy_root, self.ws, self.home):
+        self.desktop_root = t / "desktop"
+        for d in (self.claude_root, self.codex_root, self.agy_root, self.ws, self.home, self.desktop_root):
             d.mkdir()
         self.env = {
+            "CTXSHARE_CLAUDE_DESKTOP_DIR": str(self.desktop_root),
             "CTXSHARE_CLAUDE_DIR": str(self.claude_root),
             "CTXSHARE_CODEX_DIR": str(self.codex_root),
             "CTXSHARE_ANTIGRAVITY_DIR": str(self.agy_root),
@@ -251,6 +253,163 @@ class AntigravityTests(Base):
         # artifacts must also reach a native import, not only the handoff file
         res = claude.write(ctx, str(self.ws), Budget())
         self.assertIn("step one", Path(res["path"]).read_text())
+
+
+def agy_db_fixture(root: Path, ws: str, project_id: str = "pppppppp-0000-0000-0000-000000000001"):
+    """conversation_summaries.db as the Manager keeps it: two conversations in one visual
+    project (one split in two index chunks), a subagent conversation and one outside any project."""
+    con = sqlite3.connect(root / "conversation_summaries.db")
+    con.execute(
+        "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', "
+        "last_modified_time datetime NOT NULL, workspace_uris text NOT NULL, project_id text NOT NULL DEFAULT '', "
+        "parent_conversation_id text NOT NULL DEFAULT '')"
+    )
+    con.execute(
+        "CREATE TABLE conversations_fts_content (id INTEGER PRIMARY KEY, c0, c1, c2, c3, c4, c5, c6, c7, "
+        "c8, c9, c10, c11, c12, c13, c14)"
+    )
+    uri = json.dumps([Path(ws).as_uri()])
+    convs = {
+        "c1111111-0000-0000-0000-000000000001": ("Plan the API", "2026-04-01 10:00:00.1+00:00", project_id, ""),
+        "c2222222-0000-0000-0000-000000000002": ("Fix the login", "2026-04-02 10:00:00.1+00:00", project_id, ""),
+        "c3333333-0000-0000-0000-000000000003": ("helper", "2026-04-02 11:00:00.1+00:00", project_id,
+                                                 "c2222222-0000-0000-0000-000000000002"),
+        "c4444444-0000-0000-0000-000000000004": ("Loose chat", "2026-04-03 10:00:00.1+00:00", "outside-of-project", ""),
+    }
+    for cid, (title, mtime, pid, parent) in convs.items():
+        con.execute("INSERT INTO conversation_summaries VALUES (?, '', ?, ?, ?, ?)", (cid, mtime, uri, pid, parent))
+        con.execute(
+            "INSERT INTO conversations_fts_content (c0, c1, c10, c11, c12, c13, c14) VALUES (?, -1, ?, 'ws', ?, '', '')",
+            (cid, title, "my project" if pid == project_id else ""),
+        )
+
+    def chunk(cid, index, users, agents):
+        def body(parts):
+            raw, marks = b"", []
+            for step, text in parts:
+                marks.append([step, len(raw)])
+                raw += (text + "\n").encode()
+            return raw.decode(), json.dumps(marks).encode()  # offsets are stored as a blob
+
+        ub, uo = body(users)
+        ab, ao = body(agents)
+        con.execute(
+            "INSERT INTO conversations_fts_content (c0, c1, c8, c9, c13, c14) VALUES (?, ?, ?, ?, ?, ?)",
+            (cid, index, uo, ao, ub, ab),
+        )
+
+    first = "c1111111-0000-0000-0000-000000000001"
+    # multi-byte text before later offsets: offsets are bytes, not characters
+    chunk(first, 0, [(0, "Crie a API de usuários ção"), (6, "e a paginação?")],
+          [(2, ""), (4, "Criei GET /users."), (8, "Paginação feita.")])
+    chunk(first, 1, [(10, "obrigado")], [(12, "De nada.")])
+    chunk("c2222222-0000-0000-0000-000000000002", 0, [(0, "fix the login")], [(3, "Fixed the missing await.")])
+    chunk("c4444444-0000-0000-0000-000000000004", 0, [(0, "hi")], [(1, "hello")])
+    con.commit()
+    con.close()
+    return project_id
+
+
+def desktop_fixture(root: Path) -> Path:
+    account, org = "acct-0001", "org-0001"
+    (root / "config.json").write_text(json.dumps({"lastKnownAccountUuid": account}))
+    d = root / "claude-code-sessions" / account / org
+    d.mkdir(parents=True)
+    (d / "deleted_old").write_text("1793800551755")
+    return d
+
+
+class AntigravityChatTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.pid = agy_db_fixture(self.agy_root, str(self.ws))
+
+    def test_chat_turns_follow_steps_across_chunks(self):
+        ctx = antigravity.load("c1111111")
+        self.assertEqual(
+            [(m.role, m.text) for m in ctx.messages],
+            [("user", "Crie a API de usuários ção"), ("assistant", "Criei GET /users."),
+             ("user", "e a paginação?"), ("assistant", "Paginação feita."),
+             ("user", "obrigado"), ("assistant", "De nada.")],
+        )
+        self.assertEqual((ctx.title, ctx.cwd, ctx.project), ("Plan the API", str(self.ws), "my project"))
+        self.assertIn("search index", " ".join(ctx.notes))
+
+    def test_sessions_carry_project_and_skip_subagents(self):
+        by_id = {s.id[:8]: s for s in antigravity.list_sessions()}
+        self.assertEqual(sorted(by_id), ["c1111111", "c2222222", "c4444444"])
+        self.assertEqual(by_id["c1111111"].project_id, self.pid)
+        self.assertEqual(by_id["c2222222"].updated_at, "2026-04-02T10:00:00Z")
+        self.assertIsNone(by_id["c4444444"].project_id)
+
+    def test_projects_offline_and_lookup(self):
+        [p] = antigravity.list_projects(api=False)
+        self.assertEqual((p["id"], p["name"], p["folder"]), (self.pid, "my project", str(self.ws)))
+        self.assertEqual([s.id[:8] for s in p["sessions"]], ["c2222222", "c1111111"])
+        for key in ("my project", "MY PROJECT", self.pid[:6], str(self.ws)):
+            self.assertEqual(antigravity.find_project(key, api=False)["id"], self.pid)
+        with self.assertRaises(NotFound):
+            antigravity.find_project("nope", api=False)
+
+    def test_project_to_claude_lists_project_and_conversations_in_desktop(self):
+        sessions_dir = desktop_fixture(self.desktop_root)
+        code, out = run_cli("transfer", "agy", "--project", "my project", "--to", "claude")
+        self.assertEqual(code, 0, out)
+        self.assertIn("2 imported", out)
+
+        # Claude Code: one resumable transcript per conversation, in the project's folder
+        cc = {s.title: s for s in claude.list_sessions()}
+        self.assertEqual(sorted(cc), ["[antigravity] Fix the login", "[antigravity] Plan the API"])
+        ws = os.path.realpath(self.ws)
+        self.assertTrue(all(s.cwd == ws for s in cc.values()))
+        self.assertIn("Paginação feita.", Path(cc["[antigravity] Plan the API"].path).read_text())
+
+        # Claude app: each one listed in the Code sidebar, grouped under the project folder
+        records = [json.loads(p.read_text()) for p in sessions_dir.glob("local_*.json")]
+        self.assertEqual(
+            sorted((r["title"], r["cwd"], r["cliSessionId"]) for r in records),
+            sorted((t, ws, s.id) for t, s in cc.items()),
+        )
+        self.assertTrue(all(r["sessionId"].startswith("local_") and not r["isArchived"] for r in records))
+        self.assertEqual((sessions_dir / "deleted_old").read_text(), "1793800551755")
+
+        # the project becomes a shared name holding every conversation in both tools
+        reg = Registry()
+        try:
+            links = reg.links("my-project")
+        finally:
+            reg.close()
+        self.assertEqual(sorted(l.tool for l in links), ["antigravity", "antigravity", "claude", "claude"])
+
+        # running it again duplicates nothing
+        code, out = run_cli("transfer", "agy", "--project", "my project", "--to", "claude")
+        self.assertEqual(code, 0, out)
+        self.assertIn("0 imported, 2 already there", out)
+        self.assertEqual(len(claude.list_sessions()), 2)
+        self.assertEqual(len(list(sessions_dir.glob("local_*.json"))), 2)
+
+    def test_single_conversation_and_opt_out(self):
+        sessions_dir = desktop_fixture(self.desktop_root)
+        code, out = run_cli("transfer", "agy", "c2222222", "--to", "claude", "--no-desktop")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(list(sessions_dir.glob("local_*.json")), [])
+        code, out = run_cli("transfer", "agy", "c1111111", "--to", "claude")
+        self.assertIn("listed in the Claude app", out)
+        self.assertEqual(len(list(sessions_dir.glob("local_*.json"))), 1)
+
+    def test_without_desktop_app_only_claude_code(self):
+        code, out = run_cli("transfer", "agy", "--project", self.pid[:8], "--to", "claude")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("desktop:", out)
+        self.assertEqual(len(claude.list_sessions()), 2)
+        self.assertIsNone(claude_desktop.sessions_dir())
+
+    def test_projects_command(self):
+        with mock.patch("ctxshare.adapters.antigravity._manager_connection", side_effect=RuntimeError("down")):
+            code, out = run_cli("projects")
+        self.assertEqual(code, 0, out)
+        self.assertIn("my project", out)
+        self.assertIn("2 conversations", out)
 
 
 def run_cli(*argv):

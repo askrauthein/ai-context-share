@@ -37,6 +37,8 @@ Without installing: `PYTHONPATH=src python3 -m ctxshare ...`
 | `ctxshare export TOOL [SESSION] [-o FILE] [-f json\|md]` | Write a portable bundle (`.ctx.json`) or Markdown |
 | `ctxshare import BUNDLE --to TOOL [--cwd DIR]` | Load a bundle into a tool |
 | `ctxshare transfer TOOL [SESSION] --to TOOL` | Export and import in one step |
+| `ctxshare transfer agy --project PROJECT --to TOOL` | Import every conversation of an Antigravity visual project |
+| `ctxshare projects [-n N] [--json]` | Antigravity visual projects and their conversations |
 | `ctxshare find KEY [--deep] [-t TOOL] [--json]` | Find contexts by any key: an id from any tool, a name, a title or a path |
 | `ctxshare open KEY [TOOL] [--print] [-- AGENT_ARGS]` | Start the agent on the matching session, importing it first if that tool has none |
 
@@ -53,6 +55,27 @@ Import options:
 - `--no-index`: Codex only, do not register the thread in Codex's index.
 - `--copy`: copy the resume command or prompt to the clipboard (macOS).
 - `--dry-run`: print what would be imported, write nothing.
+- `--no-desktop`: Claude only, write the Claude Code transcript without listing it in the
+  Claude app's Code sidebar.
+
+### Antigravity visual projects into Claude
+
+```console
+$ ctxshare projects
+30c8d6da  ai-context-share            2 conversations  ~/proj/ai-context-share
+    cb0b48f3  2026-12-02T22:39  Import Antigravity To Claude
+    ...
+$ ctxshare transfer agy --project ai-context-share --to claude
+```
+
+- `PROJECT` is the project's name, id, id prefix or folder.
+- Every top-level conversation of the project (subagent conversations are skipped) becomes a
+  resumable Claude Code session in the project's folder, oldest first.
+- Each one is also listed in the Claude desktop app's Code sidebar, under the project's folder,
+  titled `[antigravity] <title>`. The same happens for a single `transfer agy SESSION --to claude`.
+- The project's name becomes a shared name holding every conversation in both tools
+  (override with `--name`). Running it again skips conversations already imported.
+- A project with no folder on this machine needs `--cwd DIR`.
 
 Context budget (all commands that render):
 
@@ -164,13 +187,19 @@ links(tool, session_id, name -> names.name, title, cwd,
 |---|---|---|---|
 | Claude Code | `~/.claude/projects/<cwd-slug>/<id>.jsonl` | Full conversation: prompts, replies, tool calls and results. Follows the live branch (rewinds are skipped), drops injected reminders and meta records. | Native transcript, resumable with `claude --resume <id>`; titled `[source] title`. |
 | Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, older ones compressed to `.jsonl.zst` by Codex 0.17x; titles in the `threads` table of `state_*.sqlite` and `session_index.jsonl` | Full conversation; drops injected environment/AGENTS.md/permission messages. Reads compressed rollouts (Python 3.14+ or the `zstd` command). | Native rollout, resumable with `codex resume <id>`; the ctxshare header goes in a developer message so the thread is titled by its real first prompt; registered in `session_index.jsonl` and the `threads` table. `open` also finds the `codex` CLI bundled in `ChatGPT.app`. |
-| Antigravity | `~/.gemini/antigravity`: `conversations/*.pb` (encrypted), `brain/<id>/*.md`, `agyhub_summaries_proto.pb` | Title, workspace and the agent's artifacts (task list, implementation plan, walkthrough). The chat turns are encrypted at rest and cannot be read. | Markdown handoff in `<workspace>/.ctxshare/` plus a prompt to paste into the agent. |
+| Antigravity | `~/.gemini/antigravity`: `conversations/*.pb` (encrypted), `brain/<id>/*.md`, `agyhub_summaries_proto.pb`, `conversation_summaries.db` | Title, workspace, visual project, the text of prompts and replies (from the Manager's search index in `conversation_summaries.db`, opened read-only; the agent's tool calls are not indexed) and the agent's artifacts (task list, implementation plan, walkthrough). | Markdown handoff in `<workspace>/.ctxshare/` plus a prompt to paste into the agent. |
 
 An imported session is a replay as text: tool calls and results become text inside
 the assistant turns, and the receiving model is told to re-check files before acting.
 Reasoning/thinking blocks are not carried (they are encrypted or signed by each vendor).
 
+The Claude desktop app lists Code sessions from
+`~/Library/Application Support/Claude/claude-code-sessions/<account>/<org>/local_<id>.json`, each
+pointing at a Claude Code transcript (`cliSessionId`) and its folder (`cwd`). Importing into
+`claude` writes that file too, when the app has stored Code sessions before.
+
 Overrides for the data directories: `CTXSHARE_CLAUDE_DIR` (or `CLAUDE_CONFIG_DIR`),
+`CTXSHARE_CLAUDE_DESKTOP_DIR`,
 `CTXSHARE_CODEX_DIR` (or `CODEX_HOME`), `CTXSHARE_ANTIGRAVITY_DIR`.
 
 ## Bundle format
